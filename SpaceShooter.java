@@ -8,7 +8,8 @@ import java.util.Random;
 /**
  * Space Shooter - a simple 2D arcade game using Java Swing.
  *
- * Controls: Arrow keys / WASD to move, SPACE to shoot, R to restart.
+ * Controls: Arrow keys / WASD to move, SPACE to shoot, P to pause, R to restart.
+ * Power-ups (dropped by enemies): T = triple shot, S = shield, + = extra life.
  * Run with:  java SpaceShooter.java
  */
 public class SpaceShooter {
@@ -58,6 +59,8 @@ class Player extends Entity {
     static final int SHOOT_COOLDOWN = 10; // frames between shots
     int cooldown = 0;
     int invincible = 0; // frames of invincibility after being hit
+    int tripleTimer = 0; // frames of triple-shot remaining
+    boolean shield = false;
 
     Player(double x, double y) {
         super(x, y, 40, 40);
@@ -72,15 +75,23 @@ class Player extends Entity {
         return cooldown == 0;
     }
 
-    Bullet shoot() {
+    List<Bullet> shoot() {
         cooldown = SHOOT_COOLDOWN;
-        return new Bullet(x + width / 2.0 - 2, y - 10, -9, true);
+        List<Bullet> shots = new ArrayList<>();
+        double cx = x + width / 2.0 - 2;
+        shots.add(new Bullet(cx, y - 10, 0, -9, true));
+        if (tripleTimer > 0) {
+            shots.add(new Bullet(cx, y - 6, -2.5, -9, true));
+            shots.add(new Bullet(cx, y - 6, 2.5, -9, true));
+        }
+        return shots;
     }
 
     @Override
     void update() {
         if (cooldown > 0) cooldown--;
         if (invincible > 0) invincible--;
+        if (tripleTimer > 0) tripleTimer--;
     }
 
     @Override
@@ -105,23 +116,39 @@ class Player extends Entity {
         // Cockpit
         g.setColor(Color.WHITE);
         g.fillOval(cx - 4, top + 14, 8, 10);
+
+        // Shield bubble
+        if (shield) {
+            g.setColor(new Color(80, 255, 160, 70));
+            g.fillOval(cx - 30, top - 8, 60, 60);
+            g.setColor(new Color(80, 255, 160));
+            g.setStroke(new BasicStroke(2f));
+            g.drawOval(cx - 30, top - 8, 60, 60);
+        }
     }
 }
 
 class Bullet extends Entity {
     final double speed;
+    final double vx;
     final boolean fromPlayer;
 
     Bullet(double x, double y, double speed, boolean fromPlayer) {
+        this(x, y, 0, speed, fromPlayer);
+    }
+
+    Bullet(double x, double y, double vx, double speed, boolean fromPlayer) {
         super(x, y, 4, 14);
+        this.vx = vx;
         this.speed = speed;
         this.fromPlayer = fromPlayer;
     }
 
     @Override
     void update() {
+        x += vx;
         y += speed;
-        if (y < -height || y > 800) dead = true;
+        if (y < -height || y > 800 || x < -10 || x > 700) dead = true;
     }
 
     @Override
@@ -176,6 +203,45 @@ class Enemy extends Entity {
                 new int[]{py, py, py + height}, 3);
         g.setColor(new Color(255, 220, 220));
         g.fillOval(px + width / 2 - 5, py + 6, 10, 10);
+    }
+}
+
+class PowerUp extends Entity {
+    enum Type {TRIPLE, SHIELD, LIFE}
+
+    final Type type;
+    double age = 0;
+
+    PowerUp(double cx, double cy, Type type) {
+        super(cx - 12, cy - 12, 24, 24);
+        this.type = type;
+    }
+
+    @Override
+    void update() {
+        age++;
+        y += 2;
+        if (y > 800) dead = true;
+    }
+
+    @Override
+    void draw(Graphics2D g) {
+        Color c;
+        String label;
+        switch (type) {
+            case TRIPLE -> { c = new Color(255, 190, 40); label = "T"; }
+            case SHIELD -> { c = new Color(80, 255, 160); label = "S"; }
+            default -> { c = new Color(255, 100, 140); label = "+"; }
+        }
+        int pulse = (int) (Math.sin(age * 0.15) * 3);
+        g.setColor(new Color(c.getRed(), c.getGreen(), c.getBlue(), 90));
+        g.fillOval((int) x - 4 - pulse, (int) y - 4 - pulse, width + 8 + pulse * 2, height + 8 + pulse * 2);
+        g.setColor(c);
+        g.fillOval((int) x, (int) y, width, height);
+        g.setColor(Color.BLACK);
+        g.setFont(new Font("SansSerif", Font.BOLD, 16));
+        int w = g.getFontMetrics().stringWidth(label);
+        g.drawString(label, (int) x + (width - w) / 2, (int) y + 17);
     }
 }
 
@@ -238,11 +304,12 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
     private final List<Bullet> bullets = new ArrayList<>();
     private final List<Enemy> enemies = new ArrayList<>();
     private final List<Explosion> explosions = new ArrayList<>();
+    private final List<PowerUp> powerUps = new ArrayList<>();
     private final List<Star> stars = new ArrayList<>();
 
     private boolean left, right, up, down, firing;
     private int score, lives, level, spawnTimer, highScore;
-    private boolean gameOver;
+    private boolean gameOver, paused;
 
     GamePanel() {
         setPreferredSize(new Dimension(WIDTH, HEIGHT));
@@ -261,6 +328,8 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         bullets.clear();
         enemies.clear();
         explosions.clear();
+        powerUps.clear();
+        paused = false;
         score = 0;
         lives = 3;
         level = 1;
@@ -273,7 +342,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
     @Override
     public void actionPerformed(ActionEvent e) {
         for (Star s : stars) s.update(WIDTH, HEIGHT, rng);
-        if (!gameOver) update();
+        if (!gameOver && !paused) update();
         repaint();
     }
 
@@ -283,7 +352,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         int dy = (down ? 1 : 0) - (up ? 1 : 0);
         player.move(dx, dy, WIDTH, HEIGHT);
         player.update();
-        if (firing && player.canShoot()) bullets.add(player.shoot());
+        if (firing && player.canShoot()) bullets.addAll(player.shoot());
 
         // Spawn enemies (faster as the level goes up)
         if (--spawnTimer <= 0) {
@@ -306,6 +375,16 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         bullets.addAll(newBullets);
 
         checkCollisions();
+
+        // Power-ups fall and can be collected
+        powerUps.forEach(PowerUp::update);
+        for (PowerUp pu : powerUps) {
+            if (!pu.dead && pu.bounds().intersects(player.bounds())) {
+                pu.dead = true;
+                applyPowerUp(pu.type);
+            }
+        }
+        powerUps.removeIf(pu -> pu.dead);
 
         // Remove anything that's flagged dead or has left the screen
         enemies.removeIf(en -> en.y > HEIGHT);
@@ -344,6 +423,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
                             en.dead = true;
                             score += 10;
                             explosions.add(new Explosion(en.x + en.width / 2.0, en.y + en.height / 2.0));
+                            maybeDropPowerUp(en.x + en.width / 2.0, en.y + en.height / 2.0);
                         }
                         break;
                     }
@@ -364,7 +444,29 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         }
     }
 
+    private void maybeDropPowerUp(double cx, double cy) {
+        if (rng.nextInt(100) >= 14) return; // 14% drop chance
+        int roll = rng.nextInt(10);
+        PowerUp.Type type = roll < 5 ? PowerUp.Type.TRIPLE : (roll < 8 ? PowerUp.Type.SHIELD : PowerUp.Type.LIFE);
+        powerUps.add(new PowerUp(cx, cy, type));
+    }
+
+    private void applyPowerUp(PowerUp.Type type) {
+        switch (type) {
+            case TRIPLE -> player.tripleTimer = 60 * 8; // 8 seconds
+            case SHIELD -> player.shield = true;
+            case LIFE -> lives = Math.min(5, lives + 1);
+        }
+        score += 5;
+    }
+
     private void hitPlayer() {
+        if (player.shield) { // shield absorbs one hit
+            player.shield = false;
+            player.invincible = 45;
+            explosions.add(new Explosion(player.x + player.width / 2.0, player.y));
+            return;
+        }
         lives--;
         player.invincible = 90;
         explosions.add(new Explosion(player.x + player.width / 2.0, player.y + player.height / 2.0));
@@ -386,6 +488,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
         }
 
         for (Enemy en : enemies) en.draw(g);
+        for (PowerUp pu : powerUps) pu.draw(g);
         for (Bullet b : bullets) b.draw(g);
         if (!gameOver) player.draw(g);
         for (Explosion ex : explosions) ex.draw(g);
@@ -402,6 +505,29 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
 
         g.setColor(new Color(255, 90, 90));
         g.drawString("Lives: " + "\u2665 ".repeat(Math.max(0, lives)), WIDTH - 140, 24);
+
+        // Active power-up status
+        g.setFont(new Font("Monospaced", Font.BOLD, 14));
+        int sy = HEIGHT - 12;
+        if (player.tripleTimer > 0) {
+            g.setColor(new Color(255, 190, 40));
+            g.drawString(String.format("TRIPLE SHOT %.1fs", player.tripleTimer / 60.0), 12, sy);
+            sy -= 20;
+        }
+        if (player.shield) {
+            g.setColor(new Color(80, 255, 160));
+            g.drawString("SHIELD READY", 12, sy);
+        }
+
+        if (paused) {
+            g.setColor(new Color(0, 0, 0, 150));
+            g.fillRect(0, 0, WIDTH, HEIGHT);
+            g.setColor(Color.WHITE);
+            g.setFont(new Font("SansSerif", Font.BOLD, 44));
+            centerText(g, "PAUSED", HEIGHT / 2);
+            g.setFont(new Font("SansSerif", Font.PLAIN, 20));
+            centerText(g, "Press P to resume", HEIGHT / 2 + 36);
+        }
     }
 
     private void drawGameOver(Graphics2D g) {
@@ -428,6 +554,7 @@ class GamePanel extends JPanel implements ActionListener, KeyListener {
     public void keyPressed(KeyEvent e) {
         setKey(e.getKeyCode(), true);
         if (e.getKeyCode() == KeyEvent.VK_R && gameOver) resetGame();
+        if (e.getKeyCode() == KeyEvent.VK_P && !gameOver) paused = !paused;
     }
 
     @Override
